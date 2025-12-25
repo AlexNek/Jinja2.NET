@@ -57,8 +57,8 @@ public class IfBlockRenderer : INodeRenderer
     {
         // Apply whitespace trimming to block children
         WhitespaceTrimmer.ApplyWhitespaceTrimming(node.Children);
-
         // Create scope that inherits from parent scope and global context
+        var setVariables = GetVariablesBeingSet(node);
         renderer.ScopeManager.PushScope();
         try
         {
@@ -71,8 +71,20 @@ public class IfBlockRenderer : INodeRenderer
                 currentScope[kvp.Key] = kvp.Value;
             }
 
-            foreach (var child in node.Children ?? [])
+            // If the first child is a whitespace-only TextNode followed by a block-form `set`,
+            // skip that leading whitespace so captured block content isn't prefixed by indentation.
+            var childrenToRender = node.Children ?? new List<ASTNode>();
+            int startIndex = 0;
+            if (childrenToRender.Count >= 2 && childrenToRender[0] is TextNode firstText && string.IsNullOrWhiteSpace(firstText.Content)
+                && childrenToRender[1] is BlockNode firstBlock && firstBlock.Name == TemplateConstants.BlockNames.Set
+                && firstBlock.Children != null && firstBlock.Children.Count > 0)
             {
+                startIndex = 1;
+            }
+
+            for (int ci = startIndex; ci < childrenToRender.Count; ci++)
+            {
+                var child = childrenToRender[ci];
                 // Skip elif/else blocks when rendering main if content
                 if (child is BlockNode childBlock &&
                     (childBlock.Name == TemplateConstants.BlockNames.Elif ||
@@ -82,21 +94,15 @@ public class IfBlockRenderer : INodeRenderer
                 }
 
                 var childResult = renderer.Visit(child);
+                // debug logging removed
                 if (childResult != null)
                 {
                     result.Append(childResult);
                 }
             }
 
-            // Propagate variable changes back to parent scope
-            // Only propagate variables that existed in parent scope (were modified, not newly created)
-            foreach (var kvp in currentScope)
-            {
-                if (parentScope.ContainsKey(kvp.Key))
-                {
-                    parentScope[kvp.Key] = kvp.Value;
-                }
-            }
+            // Propagate variable changes back to parent scope for variables created via `set`
+            renderer.ScopeManager.PropagateVariablesToParent(renderer.Context, string.Empty, setVariables);
         }
         finally
         {
@@ -106,6 +112,7 @@ public class IfBlockRenderer : INodeRenderer
 
     private void RenderElseOrElifBlocks(IRenderer renderer, BlockNode node, StringBuilder result)
     {
+        var setVariables = GetVariablesBeingSet(node);
         renderer.ScopeManager.PushScope();
         try
         {
@@ -147,18 +154,49 @@ public class IfBlockRenderer : INodeRenderer
                 }
             }
 
-            // Propagate variable changes back to parent scope
-            foreach (var kvp in currentScope)
-            {
-                if (parentScope.ContainsKey(kvp.Key))
-                {
-                    parentScope[kvp.Key] = kvp.Value;
-                }
-            }
+            // Propagate variable changes back to parent scope for variables created via `set`
+            renderer.ScopeManager.PropagateVariablesToParent(renderer.Context, string.Empty, setVariables);
         }
         finally
         {
             renderer.ScopeManager.PopScope();
         }
+    }
+
+    private static HashSet<string> GetVariablesBeingSet(BlockNode node)
+    {
+        var setVariables = new HashSet<string>();
+
+        void AnalyzeNode(ASTNode n)
+        {
+            if (n is BlockNode b)
+            {
+                if (b.Name == TemplateConstants.BlockNames.Set)
+                {
+                    foreach (var arg in b.Arguments.OfType<IdentifierNode>().Take(b.Arguments.Count - 1))
+                    {
+                        setVariables.Add(arg.Name);
+                    }
+                }
+
+                if (b.Children != null)
+                {
+                    foreach (var child in b.Children)
+                    {
+                        AnalyzeNode(child);
+                    }
+                }
+            }
+        }
+
+        if (node.Children != null)
+        {
+            foreach (var child in node.Children)
+            {
+                AnalyzeNode(child);
+            }
+        }
+
+        return setVariables;
     }
 }

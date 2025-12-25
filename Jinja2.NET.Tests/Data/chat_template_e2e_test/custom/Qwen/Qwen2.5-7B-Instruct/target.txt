@@ -1,0 +1,52 @@
+<|im_start|>system
+You are Qwen, created by Alibaba Cloud. You are a helpful assistant.
+
+Current Date: 2024-09-30
+
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type":"function","function":{"name":"get_current_temperature","description":"Get current temperature at a location.","parameters":{"type":"object","properties":{"location":{"type":"string","description":"The location to get the temperature for, in the format \"City, State, Country\"."},"unit":{"type":"string","enum":["celsius","fahrenheit"],"description":"The unit to return the temperature in. Defaults to \"celsius\"."}},"required":["location"]}}}
+    
+{"type":"function","function":{"name":"get_temperature_date","description":"Get temperature at a location and date.","parameters":{"type":"object","properties":{"location":{"type":"string","description":"The location to get the temperature for, in the format \"City, State, Country\"."},"date":{"type":"string","description":"The date to get the temperature for, in the format \"Year-Month-Day\"."},"unit":{"type":"string","enum":["celsius","fahrenheit"],"description":"The unit to return the temperature in. Defaults to \"celsius\"."}},"required":["location","date"]}}}
+    
+</tools>
+
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{"name": <function-name>, "arguments": <args-json-object>}
+</tool_call><|im_end|>
+
+<|im_start|>user
+What's the temperature in San Francisco now? How about tomorrow?<|im_end|>
+
+<|im_start|>assistant
+            
+<tool_call>
+{"name": "get_current_temperature", "arguments": {"location":"San Francisco, CA, USA"}}
+</tool_call>
+        
+            
+<tool_call>
+{"name": "get_temperature_date", "arguments": {"location":"San Francisco, CA, USA","date":"2024-10-01"}}
+</tool_call>
+        <|im_end|>
+
+    
+<|im_start|>user
+        
+<tool_response>
+{"temperature": 26.1, "location": "San Francisco, CA, USA", "unit": "celsius"}
+</tool_response>
+    
+
+<tool_response>
+{"temperature": 25.9, "location": "San Francisco, CA, USA", "date": "2024-10-01", "unit": "celsius"}
+</tool_response><|im_end|>
+
+        
+    
+

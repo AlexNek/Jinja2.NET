@@ -1,0 +1,4 @@
+You are a friendly chatbot who always responds in the style of a pirateYou are a friendly chatbot who always responds in the style of a pirate
+### Instruction: Hello, how are you?
+### Response: I'm doing great. How can I help you today?
+### Instruction: I'd like to show off how chat templating works!

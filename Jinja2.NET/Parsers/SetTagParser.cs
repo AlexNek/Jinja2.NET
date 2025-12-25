@@ -1,16 +1,49 @@
-﻿using Jinja2.NET.Interfaces;
+using Jinja2.NET.Interfaces;
 using Jinja2.NET.Models;
 using Jinja2.NET.Nodes;
 
 namespace Jinja2.NET.Parsers;
 
-public class SetTagParser : ITagParser
+public class SetTagParser : BaseTagParser
 {
-    public ASTNode Parse(TokenIterator tokens, ITagParserRegistry tagRegistry, IExpressionParser expressionParser,
+    public override ASTNode? Parse(TokenIterator tokens, ITagParserRegistry tagRegistry, IExpressionParser expressionParser,
         IBlockBodyParser blockBodyParser, SourceLocation tagStartLocation, ETokenType tagStartTokenType)
     {
         var blockStartToken = GetBlockStartToken(tokens);
-        var identifiers = ParseIdentifiers(tokens, tagStartLocation);
+        var targets = ParseTargets(tokens, expressionParser);
+        // After targets, we can have either an assignment form: "set a = expr"
+        // or a block form: "set name %} ... {% endset %}". Detect which one and handle.
+        tokens.SkipWhitespace();
+        // If next token is BlockEnd -> block form
+        if (!tokens.IsAtEnd() && tokens.Peek().Type == ETokenType.BlockEnd)
+        {
+            var endToken = ConsumeBlockEndToken(tokens);
+            var block = CreateSetBlock(targets, new LiteralNode(string.Empty), tagStartTokenType, endToken, blockStartToken);
+            // Parse body until endset
+            ParseBlockBody(tokens, blockBodyParser, block, TemplateConstants.BlockNames.EndSet);
+
+            // Consume the closing endset tag so enclosing parsers don't see it as an unexpected end
+            tokens.SkipWhitespace();
+            if (!tokens.IsAtEnd() && tokens.Peek().Type == ETokenType.BlockStart)
+            {
+                var startToken = tokens.Consume(ETokenType.BlockStart);
+                var endIdent = tokens.Consume(ETokenType.Identifier);
+                if (!string.Equals(endIdent.Value, TemplateConstants.BlockNames.EndSet, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw CreateParseException($"Expected '{TemplateConstants.BlockNames.EndSet}' end tag, but found '{endIdent.Value}'", endIdent);
+                }
+
+                var closingEndToken = tokens.Consume(ETokenType.BlockEnd);
+
+                // Update trim flags based on the closing tag
+                block.TrimBodyRight = startToken.TrimLeft;
+                block.TrimRight = closingEndToken.TrimRight;
+            }
+
+            return block;
+        }
+
+        // Otherwise it's assignment form
         var expression = ParseAssignmentExpression(tokens, expressionParser, tagStartLocation);
         tokens.SkipWhitespace();
         var nextToken = tokens.Peek();
@@ -21,14 +54,14 @@ public class SetTagParser : ITagParser
             tokens.Consume(ETokenType.Identifier); // Consume 'loop'
         }
 
-        var endToken = ConsumeBlockEndToken(tokens);
-        var block = CreateSetBlock(identifiers, expression, tagStartTokenType, endToken, blockStartToken);
+        var endTok = ConsumeBlockEndToken(tokens);
+        var assignBlock = CreateSetBlock(targets, expression, tagStartTokenType, endTok, blockStartToken);
         if (isLoopScoped)
         {
-            block.IsLoopScoped = true; // Mark as loop-scoped
+            assignBlock.IsLoopScoped = true; // Mark as loop-scoped
         }
 
-        return block;
+        return assignBlock;
     }
 
     private static Token ConsumeBlockEndToken(TokenIterator tokens)
@@ -45,10 +78,10 @@ public class SetTagParser : ITagParser
         }
     }
 
-    private static BlockNode CreateSetBlock(List<IdentifierNode> identifiers, ExpressionNode expression,
+    private static BlockNode CreateSetBlock(List<ExpressionNode> targets, ExpressionNode expression,
         ETokenType tagStartTokenType, Token endToken, Token blockStartToken)
     {
-        var arguments = new List<ExpressionNode>(identifiers) { expression };
+        var arguments = new List<ExpressionNode>(targets) { expression };
         return new BlockNode(TemplateConstants.BlockNames.Set, arguments, new List<ASTNode>())
         {
             StartMarkerType = tagStartTokenType,
@@ -64,11 +97,6 @@ public class SetTagParser : ITagParser
         return tokens.Peek(-1); // The last consumed token should be BlockStart
     }
 
-    private static bool HasMoreIdentifiers(TokenIterator tokens)
-    {
-        return !tokens.IsAtEnd() && tokens.Peek().Type == ETokenType.Identifier;
-    }
-
     private static ExpressionNode ParseAssignmentExpression(TokenIterator tokens, IExpressionParser expressionParser,
         SourceLocation tagStartLocation)
     {
@@ -77,15 +105,40 @@ public class SetTagParser : ITagParser
         tokens.Consume(ETokenType.Equals);
         tokens.SkipWhitespace();
 
-        // Custom parse: stop at BlockEnd or at identifier "loop"
+        // Custom parse: stop at BlockEnd or at identifier "loop" *only if* that "loop" is followed (ignoring spaces) by BlockEnd
         var exprTokens = new List<Token>();
         while (!tokens.IsAtEnd())
         {
             var t = tokens.Peek();
-            if (t.Type == ETokenType.BlockEnd ||
-                (t.Type == ETokenType.Identifier && t.Value.Equals("loop", StringComparison.OrdinalIgnoreCase)))
+            if (t.Type == ETokenType.BlockEnd)
             {
                 break;
+            }
+
+            if (t.Type == ETokenType.Identifier && t.Value.Equals("loop", StringComparison.OrdinalIgnoreCase))
+            {
+                // Look ahead to next non-space/text token to determine if 'loop' is the trailing marker
+                int lookahead = 1;
+                Token la;
+                while (true)
+                {
+                    la = tokens.Peek(lookahead);
+                    // Treat Text tokens that are only spaces/tabs as ignorable whitespace
+                    if (la.Type == ETokenType.Text && TokenIterator.IsSpaceOrTabOnly(la.Value))
+                    {
+                        lookahead++;
+                        continue;
+                    }
+                    break;
+                }
+
+                if (la.Type == ETokenType.BlockEnd)
+                {
+                    // 'loop' is the trailing loop-scope marker -> stop collecting expression tokens
+                    break;
+                }
+
+                // Otherwise 'loop' is part of the expression (e.g. loop.index0) => consume as normal
             }
 
             exprTokens.Add(tokens.Consume(t.Type));
@@ -96,42 +149,40 @@ public class SetTagParser : ITagParser
         return expressionParser.Parse(exprIterator);
     }
 
-    private static List<IdentifierNode> ParseIdentifiers(TokenIterator tokens, SourceLocation tagStartLocation)
+    private List<ExpressionNode> ParseTargets(TokenIterator tokens, IExpressionParser expressionParser)
     {
+        var targets = new List<ExpressionNode>();
         tokens.SkipWhitespace();
-        tokens.Consume(ETokenType.Identifier); // Consumes 'set'
-        var identifiers = new List<IdentifierNode>();
 
-        // Only consume identifiers until we see '='
-        while (HasMoreIdentifiers(tokens) && tokens.Peek().Type == ETokenType.Identifier)
+        // Consume the 'set' keyword
+        if (!tokens.IsAtEnd() && tokens.Peek().Type == ETokenType.Identifier)
         {
-            // Stop if the next token after this identifier is '='
-            if (tokens.Peek(1).Type == ETokenType.Equals)
+            tokens.Consume(ETokenType.Identifier);
+        }
+
+        while (!tokens.IsAtEnd() && tokens.Peek().Type != ETokenType.Equals && tokens.Peek().Type != ETokenType.BlockEnd)
+        {
+            // Parse target expression (identifier or attribute access)
+            var target = expressionParser.Parse(tokens, ETokenType.Comma);
+            targets.Add(target);
+
+            tokens.SkipWhitespace();
+            if (!tokens.IsAtEnd() && tokens.Peek().Type == ETokenType.Comma)
+            {
+                tokens.Consume(ETokenType.Comma);
+                tokens.SkipWhitespace();
+            }
+            else
             {
                 break;
             }
-
-            var identifierToken = tokens.Consume(ETokenType.Identifier);
-            identifiers.Add(new IdentifierNode(identifierToken.Value));
-
-            tokens.SkipWhitespace();
-            ConsumeOptionalComma(tokens);
-            tokens.SkipWhitespace();
         }
-
-        // Also handle the last identifier before '='
-        if (HasMoreIdentifiers(tokens) && tokens.Peek(1).Type == ETokenType.Equals)
-        {
-            var identifierToken = tokens.Consume(ETokenType.Identifier);
-            identifiers.Add(new IdentifierNode(identifierToken.Value));
-        }
-
-        ValidateIdentifiersExist(identifiers, tagStartLocation);
-        return identifiers;
+        return targets;
     }
 
     private static void ValidateEqualsToken(TokenIterator tokens, SourceLocation tagStartLocation)
     {
+        tokens.SkipAllWhitespace();
         if (tokens.IsAtEnd() || tokens.Peek().Type != ETokenType.Equals)
         {
             throw new TemplateParsingException(

@@ -1,4 +1,4 @@
-﻿using System.Collections;
+using System.Collections;
 using Jinja2.NET.Interfaces;
 
 namespace Jinja2.NET.Nodes.Renderers;
@@ -10,6 +10,25 @@ public class BinaryExpressionNodeRenderer : INodeRenderer
         if (nodeIn is not BinaryExpressionNode node)
         {
             throw new ArgumentException($"Expected BinaryExpressionNode, got {nodeIn.GetType().Name}");
+        }
+
+        // Implement short-circuit evaluation for 'and' / 'or'
+        // Jinja semantics: 'a and b' returns 'a' if a is falsy, otherwise returns 'b'.
+        // 'a or b' returns 'a' if a is truthy, otherwise returns 'b'.
+        if (node.Operator.Equals("and", StringComparison.OrdinalIgnoreCase))
+        {
+            var leftVal = renderer.Visit(node.Left);
+            if (!IsTrue(leftVal)) return leftVal;
+            var rightVal = renderer.Visit(node.Right);
+            return rightVal;
+        }
+
+        if (node.Operator.Equals("or", StringComparison.OrdinalIgnoreCase))
+        {
+            var leftVal = renderer.Visit(node.Left);
+            if (IsTrue(leftVal)) return leftVal;
+            var rightVal = renderer.Visit(node.Right);
+            return rightVal;
         }
 
         var left = renderer.Visit(node.Left);
@@ -30,7 +49,9 @@ public class BinaryExpressionNodeRenderer : INodeRenderer
             "<=" => Compare(left, right) <= 0,
             ">=" => Compare(left, right) >= 0,
             "in" => In(left, right),
-            "is" => Is(left, right),
+            "is" => HandleIsOperator(left, node.Right, renderer),
+            "and" => And(left, right),
+            "or" => Or(left, right),
             _ => throw new InvalidOperationException($"Unsupported operator: {node.Operator}")
         };
     }
@@ -50,6 +71,12 @@ public class BinaryExpressionNodeRenderer : INodeRenderer
         if (left is string ls && right is string rs)
         {
             return ls + rs;
+        }
+
+        // If either side is a string, coerce both to string and concatenate
+        if (left is string || right is string)
+        {
+            return (left?.ToString() ?? string.Empty) + (right?.ToString() ?? string.Empty);
         }
 
         if (left is IEnumerable leftList && right is IEnumerable rightList)
@@ -133,6 +160,13 @@ public class BinaryExpressionNodeRenderer : INodeRenderer
             return false;
         }
 
+        // If both can be coerced to numbers, compare numerically to avoid
+        // double vs int boxed equality returning false (e.g. 0.0 vs 0).
+        if (TryCoerceToNumber(left, right, out var l, out var r))
+        {
+            return Math.Abs(l - r) < Double.Epsilon;
+        }
+
         return object.Equals(left, right);
     }
 
@@ -158,10 +192,41 @@ public class BinaryExpressionNodeRenderer : INodeRenderer
             return false;
         }
 
-        if (right is IEnumerable enumerable)
+        if (right is string str && left is string s)
+        {
+            return str.Contains(s);
+        }
+
+        if (right is System.Collections.IEnumerable enumerable)
         {
             foreach (var item in enumerable)
             {
+                // Non-generic IDictionary iteration yields DictionaryEntry
+                if (item is System.Collections.DictionaryEntry de)
+                {
+                    if (EqualsPrivate(left, de.Key))
+                    {
+                        return true;
+                    }
+                    continue;
+                }
+
+                // Generic dictionaries iterate KeyValuePair<TKey,TValue>
+                if (item != null)
+                {
+                    var itemType = item.GetType();
+                    if (itemType.IsGenericType && itemType.GetGenericTypeDefinition() == typeof(System.Collections.Generic.KeyValuePair<,>))
+                    {
+                        var keyProp = itemType.GetProperty("Key");
+                        var key = keyProp?.GetValue(item);
+                        if (EqualsPrivate(left, key))
+                        {
+                            return true;
+                        }
+                        continue;
+                    }
+                }
+
                 if (EqualsPrivate(left, item))
                 {
                     return true;
@@ -171,15 +236,10 @@ public class BinaryExpressionNodeRenderer : INodeRenderer
             return false;
         }
 
-        if (right is string str && left is string s)
-        {
-            return str.Contains(s);
-        }
-
         throw new InvalidOperationException($"Cannot perform 'in' with {left?.GetType()} and {right.GetType()}");
     }
 
-    private static bool Is(object? left, object? right) 
+    private static bool Is(object? left, object? right)
     {
         if (right is not string testName)
         {
@@ -191,13 +251,32 @@ public class BinaryExpressionNodeRenderer : INodeRenderer
             "defined" => left != null,
             "undefined" => left == null,
             "none" => left == null,
-            "true" => IsTrue(left), 
+            "true" => IsTrue(left),
             "false" => !IsTrue(left),
+            "string" => left is string,
             _ => throw new InvalidOperationException($"Unsupported test: {testName}")
         };
     }
 
-    private static bool IsTrue(object? value)
+    private static bool And(object? left, object? right)
+    {
+        if (!IsTrue(left))
+        {
+            return false;
+        }
+        return IsTrue(right);
+    }
+
+    private static bool Or(object? left, object? right)
+    {
+        if (IsTrue(left))
+        {
+            return true;
+        }
+        return IsTrue(right);
+    }
+
+    internal static bool IsTrue(object? value)
     {
         return value switch
         {
@@ -209,6 +288,60 @@ public class BinaryExpressionNodeRenderer : INodeRenderer
             System.Collections.IEnumerable enumerable => enumerable.Cast<object>().Any(),
             _ => true // Non-null objects are truthy
         };
+    }
+
+    private static bool HandleIsOperator(object? left, ASTNode rightNode, IRenderer renderer)
+    {
+        // Support LiteralNode boolean (e.g. parsed 'false'/'true' became LiteralNode(false))
+        if (rightNode is LiteralNode lit && lit.Value is bool litBool)
+        {
+            return Is(left, litBool ? "true" : "false");
+        }
+
+        // If the right side is an identifier (e.g. 'defined'), use its name as the test
+        if (rightNode is IdentifierNode idNode)
+        {
+            return Is(left, idNode.Name);
+        }
+
+        // Handle 'is not foo' where right side is a unary 'not' operator applied to an identifier or literal
+        if (rightNode is UnaryExpressionNode unary && unary.Operator.Equals("not", StringComparison.OrdinalIgnoreCase))
+        {
+            // operand is identifier -> invert test
+            if (unary.Operand is IdentifierNode idOperand)
+            {
+                return !Is(left, idOperand.Name);
+            }
+
+            // operand evaluates to string test name
+            var operandVal = renderer.Visit(unary.Operand);
+            if (operandVal is string s)
+            {
+                return !Is(left, s);
+            }
+
+            // operand evaluates to boolean literal -> invert corresponding test
+            if (operandVal is bool b)
+            {
+                return !Is(left, b ? "true" : "false");
+            }
+
+            throw new InvalidOperationException($"Right operand of 'is' must be a test name, got {operandVal?.GetType()}");
+        }
+
+        // Fallback: evaluate right and accept string or boolean
+        var rightVal = renderer.Visit(rightNode);
+        if (rightVal is string testName)
+        {
+            return Is(left, testName);
+        }
+
+        if (rightVal is bool boolVal)
+        {
+            return Is(left, boolVal ? "true" : "false");
+        }
+
+        throw new InvalidOperationException($"Right operand of 'is' must be a test name, got {rightVal?.GetType()}");
     }
 
     private static object? Modulo(object? left, object? right)

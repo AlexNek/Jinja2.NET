@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using Jinja2.NET.Interfaces;
 using Jinja2.NET.Nodes;
 using Jinja2.NET.Nodes.Renderers;
@@ -42,11 +42,15 @@ public class Renderer : IRenderer
         _renderers[typeof(RawNode)] = new RawNodeRenderer();
         _renderers[typeof(LiteralNode)] = new LiteralNodeRenderer();
         _renderers[typeof(ListLiteralNode)] = new ListLiteralNodeRenderer();
+        _renderers[typeof(MapLiteralNode)] = new MapLiteralNodeRenderer();
+        _renderers[typeof(UnaryExpressionNode)] = new UnaryExpressionNodeRenderer();
         _renderers[typeof(BinaryExpressionNode)] = new BinaryExpressionNodeRenderer();
+        _renderers[typeof(Nodes.ConditionalExpressionNode)] = new Nodes.Renderers.ConditionalExpressionNodeRenderer();
         _renderers[typeof(IndexNode)] = new IndexNodeRenderer();
         _renderers[typeof(AttributeNode)] = new AttributeNodeRenderer();
         _renderers[typeof(CommentNode)] = new CommentNodeRenderer();
         _renderers[typeof(FunctionCallNode)] = new FunctionCallNodeRenderer();
+        _renderers[typeof(MethodCallNode)] = new MethodCallNodeRenderer();
     }
 
     public string Render(TemplateNode template)

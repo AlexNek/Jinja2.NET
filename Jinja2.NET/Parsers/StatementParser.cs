@@ -1,4 +1,5 @@
-﻿using System.Text;
+﻿using System;
+using System.Text;
 using Jinja2.NET.Interfaces;
 using Jinja2.NET.Nodes;
 
@@ -20,7 +21,7 @@ public class StatementParser : IStatementParser
 
     public (ASTNode Node, ETokenType ConsumedStartMarkerType) Parse(TokenIterator tokens)
     {
-        return Parse(tokens, []);
+        return Parse(tokens, Array.Empty<string>());
     }
 
 
@@ -62,7 +63,7 @@ public class StatementParser : IStatementParser
         var tagStartLocation = tokens.CurrentLocation;
         var trimLeft = startToken.TrimLeft;
 
-        tokens.SkipWhitespace();
+        tokens.SkipAllWhitespace();
         var blockNameToken = tokens.Peek();
         if (blockNameToken.Type != ETokenType.Identifier)
         {
@@ -81,16 +82,85 @@ public class StatementParser : IStatementParser
         }
         else
         {
-            // Gracefully handle unknown block: consume identifier and block end, create a BlockNode
-            tokens.Consume(ETokenType.Identifier);
+            // Gracefully handle unknown block.
+            // Support shorthand assignment syntax: `identifier = expression` as an implicit `set` block.
+            var identifierToken = tokens.Consume(ETokenType.Identifier);
             tokens.SkipWhitespace();
-            tokens.Consume(ETokenType.BlockEnd);
-            node = new BlockNode(blockName)
+
+            if (!tokens.IsAtEnd() && tokens.Peek().Type == ETokenType.Equals)
             {
-                StartMarkerType = startToken.Type,
-                EndMarkerType = ETokenType.BlockEnd,
-                TrimLeft = trimLeft
-            };
+                // Parse RHS expression until BlockEnd
+                tokens.Consume(ETokenType.Equals);
+                tokens.SkipWhitespace();
+                var exprTokens = new List<Token>();
+                while (!tokens.IsAtEnd() && tokens.Peek().Type != ETokenType.BlockEnd)
+                {
+                    exprTokens.Add(tokens.Consume(tokens.Peek().Type));
+                }
+
+                var endToken = tokens.Consume(ETokenType.BlockEnd);
+
+                // Parse expression tokens
+                var exprIterator = new TokenIterator(exprTokens);
+                var expression = _expressionParser.Parse(exprIterator);
+
+                // Create a set block: arguments = [ targetIdentifier, expression ]
+                var target = new IdentifierNode(identifierToken.Value);
+                var arguments = new List<ExpressionNode> { target, expression };
+                var block = new BlockNode(TemplateConstants.BlockNames.Set, arguments, new List<ASTNode>())
+                {
+                    StartMarkerType = startToken.Type,
+                    EndMarkerType = endToken.Type,
+                    TrimLeft = trimLeft,
+                    TrimRight = endToken.TrimRight
+                };
+
+                node = block;
+            }
+            else
+            {
+                // Unknown block: support implicit function-call statements like `name(args...)`
+                tokens.SkipWhitespace();
+                if (!tokens.IsAtEnd() && tokens.Peek().Type == ETokenType.LeftParen)
+                {
+                    // We consumed the identifier already; build an expression token list starting with that identifier
+                    var exprTokens = new List<Token> { identifierToken };
+                    // Collect tokens up to but not including the BlockEnd
+                    while (!tokens.IsAtEnd() && tokens.Peek().Type != ETokenType.BlockEnd)
+                    {
+                        exprTokens.Add(tokens.Consume(tokens.Peek().Type));
+                    }
+
+                    // Consume the BlockEnd token
+                    var endToken = tokens.Consume(ETokenType.BlockEnd);
+
+                    // Parse the collected tokens as an expression (should result in a FunctionCallNode)
+                    var exprIterator = new TokenIterator(exprTokens);
+                    var expression = _expressionParser.Parse(exprIterator);
+
+                    var varNode = new VariableNode(expression)
+                    {
+                        StartMarkerType = startToken.Type,
+                        EndMarkerType = endToken.Type,
+                        TrimLeft = false,
+                        TrimRight = endToken.TrimRight
+                    };
+
+                    node = varNode;
+                }
+                else
+                {
+                    // Unknown block: consume block end and return a generic BlockNode
+                    tokens.SkipWhitespace();
+                    tokens.Consume(ETokenType.BlockEnd);
+                    node = new BlockNode(blockName)
+                    {
+                        StartMarkerType = startToken.Type,
+                        EndMarkerType = ETokenType.BlockEnd,
+                        TrimLeft = trimLeft
+                    };
+                }
+            }
         }
 
         if (node is BlockNode blockNode)
@@ -142,9 +212,15 @@ public class StatementParser : IStatementParser
     private (ASTNode, ETokenType) ParseVariable(TokenIterator tokens)
     {
         var startToken = tokens.Consume(ETokenType.VariableStart);
-        tokens.SkipWhitespace();
-        var expression = _expressionParser.Parse(tokens, ETokenType.VariableEnd);
-        tokens.SkipWhitespace();
+
+        // Collect tokens up to the VariableEnd into a separate iterator so the expression
+        // parser cannot accidentally consume tokens beyond the closing marker.
+        var exprTokens = new List<Token>();
+        while (!tokens.IsAtEnd() && tokens.Peek().Type != ETokenType.VariableEnd)
+        {
+            exprTokens.Add(tokens.Consume(tokens.Peek().Type));
+        }
+
         if (tokens.IsAtEnd() || tokens.Peek().Type != ETokenType.VariableEnd)
         {
             throw new InvalidOperationException(
@@ -152,6 +228,18 @@ public class StatementParser : IStatementParser
         }
 
         var endToken = tokens.Consume(ETokenType.VariableEnd);
+
+        ExpressionNode expression;
+        if (exprTokens.Count == 0)
+        {
+            throw new TemplateParsingException(
+                $"Expected expression in variable tag at {startToken.Line}:{startToken.Column}");
+        }
+        else
+        {
+            var exprIterator = new TokenIterator(exprTokens);
+            expression = _expressionParser.Parse(exprIterator, ETokenType.EOF);
+        }
         var node = new VariableNode(expression)
         {
             StartMarkerType = startToken.Type,

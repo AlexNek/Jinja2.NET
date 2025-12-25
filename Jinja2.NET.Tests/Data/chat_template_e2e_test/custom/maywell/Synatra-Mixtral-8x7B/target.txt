@@ -1,0 +1,9 @@
+Below is an instruction that describes a task. Write a response that appropriately completes the request.
+
+### Instruction:
+Hello, how are you?
+### Response:
+I'm doing great. How can I help you today?
+### Instruction:
+I'd like to show off how chat templating works!
+
